@@ -1,0 +1,423 @@
+-- ============================================================================
+-- StockPro Afrique — Schéma PostgreSQL
+-- À exécuter avec un rôle PROPRIÉTAIRE des tables (ex: postgres), via npm run db:migrate
+-- en utilisant DATABASE_ADMIN_URL. L'API n'utilise JAMAIS ce rôle au quotidien.
+-- ============================================================================
+
+CREATE EXTENSION IF NOT EXISTS "pgcrypto"; -- pour gen_random_uuid()
+
+-- ---------------------------------------------------------------------------
+-- TYPES ÉNUMÉRÉS
+-- ---------------------------------------------------------------------------
+DO $$ BEGIN
+  CREATE TYPE user_role AS ENUM ('superadmin', 'admin', 'vendeur');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+DO $$ BEGIN
+  CREATE TYPE subscription_plan AS ENUM ('gratuit', 'standard', 'premium');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+DO $$ BEGIN
+  CREATE TYPE subscription_status AS ENUM ('actif', 'expire', 'suspendu');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+DO $$ BEGIN
+  CREATE TYPE payment_method AS ENUM ('especes', 'mobile_money', 'credit');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+DO $$ BEGIN
+  CREATE TYPE mm_operateur AS ENUM ('mtn', 'moov', 'orange');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+DO $$ BEGIN
+  CREATE TYPE movement_type AS ENUM ('vente', 'achat', 'ajustement', 'creation');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+DO $$ BEGIN
+  CREATE TYPE payment_status AS ENUM ('en_attente', 'confirme', 'echoue');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+-- ---------------------------------------------------------------------------
+-- CATALOGUE DES PLANS (configurable sans redéployer le code)
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS plans (
+  key               subscription_plan PRIMARY KEY,
+  label             text NOT NULL,
+  prix_fcfa         integer NOT NULL DEFAULT 0,
+  max_produits      integer,            -- NULL = illimité
+  max_utilisateurs  integer,            -- NULL = illimité
+  rapports_avances  boolean NOT NULL DEFAULT false,
+  export_active     boolean NOT NULL DEFAULT false,
+  clients_module    boolean NOT NULL DEFAULT false,
+  sauvegarde_auto   boolean NOT NULL DEFAULT false,
+  support           text NOT NULL DEFAULT 'communautaire'
+);
+
+INSERT INTO plans (key, label, prix_fcfa, max_produits, max_utilisateurs, rapports_avances, export_active, clients_module, sauvegarde_auto, support)
+VALUES
+  ('gratuit',  'Gratuit',  0,     20,   1,    false, false, false, false, 'communautaire'),
+  ('standard', 'Standard', 5000,  NULL, 3,    true,  true,  true,  false, 'standard'),
+  ('premium',  'Premium',  12000, NULL, NULL, true,  true,  true,  true,  'prioritaire')
+ON CONFLICT (key) DO NOTHING;
+
+-- ---------------------------------------------------------------------------
+-- TENANTS (commerces clients de la plateforme)
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS tenants (
+  id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  nom         text NOT NULL,
+  logo_url    text,
+  adresse     text,
+  ville       text,
+  pays        text,
+  telephone   text,
+  devise      text NOT NULL DEFAULT 'XOF',
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+
+-- ---------------------------------------------------------------------------
+-- ABONNEMENTS (1 par tenant)
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS subscriptions (
+  id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id       uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  plan            subscription_plan NOT NULL DEFAULT 'gratuit',
+  status          subscription_status NOT NULL DEFAULT 'actif',
+  expiry          timestamptz,          -- NULL = pas d'expiration (ex: plan gratuit)
+  last_payment_at timestamptz,
+  created_at      timestamptz NOT NULL DEFAULT now(),
+  updated_at      timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (tenant_id)
+);
+
+-- ---------------------------------------------------------------------------
+-- UTILISATEURS (tenant_id NULL uniquement pour les superadmins de la plateforme)
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS users (
+  id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id     uuid REFERENCES tenants(id) ON DELETE CASCADE,
+  nom           text NOT NULL,
+  email         text NOT NULL,
+  password_hash text NOT NULL,
+  role          user_role NOT NULL DEFAULT 'vendeur',
+  created_at    timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS users_email_lower_idx ON users (lower(email));
+CREATE INDEX IF NOT EXISTS users_tenant_idx ON users(tenant_id);
+
+-- Permissions personnalisables du rôle "vendeur" par commerce
+CREATE TABLE IF NOT EXISTS role_permissions (
+  tenant_id   uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  role        user_role NOT NULL,
+  can_ventes  boolean NOT NULL DEFAULT true,
+  can_stock   boolean NOT NULL DEFAULT false,
+  can_rapports boolean NOT NULL DEFAULT false,
+  PRIMARY KEY (tenant_id, role)
+);
+
+-- ---------------------------------------------------------------------------
+-- PRODUITS
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS products (
+  id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id    uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  nom          text NOT NULL,
+  categorie    text,
+  prix_achat   numeric(12,2) NOT NULL DEFAULT 0,
+  prix_vente   numeric(12,2) NOT NULL DEFAULT 0,
+  quantite     integer NOT NULL DEFAULT 0,
+  seuil_alerte integer NOT NULL DEFAULT 0,
+  code_barre   text,
+  client_uuid  uuid,              -- pour la synchronisation hors-ligne (idempotence)
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  updated_at   timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS products_tenant_idx ON products(tenant_id);
+CREATE UNIQUE INDEX IF NOT EXISTS products_tenant_barcode_idx ON products(tenant_id, code_barre) WHERE code_barre IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS products_client_uuid_idx ON products(tenant_id, client_uuid) WHERE client_uuid IS NOT NULL;
+
+-- Historique des mouvements de stock
+CREATE TABLE IF NOT EXISTS stock_movements (
+  id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id   uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  product_id  uuid REFERENCES products(id) ON DELETE SET NULL,
+  type        movement_type NOT NULL,
+  quantite    integer NOT NULL,
+  note        text,
+  created_by  uuid REFERENCES users(id),
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS stock_movements_tenant_idx ON stock_movements(tenant_id, created_at DESC);
+
+-- ---------------------------------------------------------------------------
+-- CLIENTS & FOURNISSEURS
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS clients (
+  id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id    uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  nom          text NOT NULL,
+  telephone    text,
+  adresse      text,
+  credit_solde numeric(12,2) NOT NULL DEFAULT 0,
+  created_at   timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS clients_tenant_idx ON clients(tenant_id);
+
+CREATE TABLE IF NOT EXISTS suppliers (
+  id               uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id        uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  nom              text NOT NULL,
+  telephone        text,
+  produits_fournis text,
+  created_at       timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS suppliers_tenant_idx ON suppliers(tenant_id);
+
+CREATE TABLE IF NOT EXISTS supplier_purchases (
+  id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id   uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  supplier_id uuid NOT NULL REFERENCES suppliers(id) ON DELETE CASCADE,
+  description text,
+  montant     numeric(12,2) NOT NULL DEFAULT 0,
+  date        timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS supplier_purchases_tenant_idx ON supplier_purchases(tenant_id);
+
+-- ---------------------------------------------------------------------------
+-- VENTES (CAISSE / POS)
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS sales (
+  id               uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id        uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  client_id        uuid REFERENCES clients(id),
+  user_id          uuid REFERENCES users(id),
+  total            numeric(12,2) NOT NULL DEFAULT 0,
+  remise           numeric(12,2) NOT NULL DEFAULT 0,
+  paiement_methode payment_method NOT NULL DEFAULT 'especes',
+  operateur_mm     mm_operateur,
+  statut           text NOT NULL DEFAULT 'payé',
+  client_uuid      uuid,             -- pour la synchronisation hors-ligne (idempotence)
+  created_at       timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS sales_tenant_idx ON sales(tenant_id, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS sales_client_uuid_idx ON sales(tenant_id, client_uuid) WHERE client_uuid IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS sale_items (
+  id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id   uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE, -- dénormalisé pour simplifier le RLS
+  sale_id     uuid NOT NULL REFERENCES sales(id) ON DELETE CASCADE,
+  product_id  uuid REFERENCES products(id),
+  nom_produit text NOT NULL,
+  prix_vente  numeric(12,2) NOT NULL,
+  prix_achat  numeric(12,2) NOT NULL,
+  quantite    integer NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sale_items_sale_idx ON sale_items(sale_id);
+CREATE INDEX IF NOT EXISTS sale_items_tenant_idx ON sale_items(tenant_id);
+
+-- ---------------------------------------------------------------------------
+-- PAIEMENTS D'ABONNEMENT (Mobile Money)
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS payments (
+  id               uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id        uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  plan             subscription_plan NOT NULL,
+  montant          numeric(12,2) NOT NULL,
+  operateur        mm_operateur,
+  statut           payment_status NOT NULL DEFAULT 'en_attente',
+  reference_externe text,
+  created_at       timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS payments_tenant_idx ON payments(tenant_id);
+
+-- ---------------------------------------------------------------------------
+-- NOTIFICATIONS (envoyées depuis le back-office SaaS)
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS notifications (
+  id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id  uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  message    text NOT NULL,
+  sent_by    uuid REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  read_at    timestamptz
+);
+CREATE INDEX IF NOT EXISTS notifications_tenant_idx ON notifications(tenant_id);
+
+-- ============================================================================
+-- ROW LEVEL SECURITY — isolation stricte entre commerces clients
+--
+-- Principe : chaque requête de l'API ouvre une transaction et exécute
+--   SET LOCAL app.tenant_id = '<uuid du commerce connecté>';
+--   SET LOCAL app.is_superadmin = 'true' | 'false';
+-- Les politiques ci-dessous n'autorisent une ligne que si son tenant_id
+-- correspond à la session, OU si la session est marquée superadmin.
+--
+-- IMPORTANT : cette protection ne fonctionne que si l'API se connecte avec un
+-- rôle PostgreSQL qui n'est PAS propriétaire des tables (voir grants.sql).
+-- Le rôle propriétaire (utilisé par les migrations) contourne toujours le RLS.
+-- ============================================================================
+
+-- Petite fonction utilitaire : caste une variable de session en uuid sans
+-- erreur quand elle est vide ou non définie (cas des routes publiques où
+-- aucun tenant n'est encore connu). Retourne NULL au lieu de lever une
+-- exception "invalid input syntax for type uuid".
+CREATE OR REPLACE FUNCTION fn_session_uuid(setting_name text) RETURNS uuid AS $$
+  SELECT NULLIF(current_setting(setting_name, true), '')::uuid;
+$$ LANGUAGE sql STABLE;
+
+ALTER TABLE tenants             ENABLE ROW LEVEL SECURITY;
+ALTER TABLE subscriptions       ENABLE ROW LEVEL SECURITY;
+ALTER TABLE users               ENABLE ROW LEVEL SECURITY;
+ALTER TABLE role_permissions    ENABLE ROW LEVEL SECURITY;
+ALTER TABLE products            ENABLE ROW LEVEL SECURITY;
+ALTER TABLE stock_movements     ENABLE ROW LEVEL SECURITY;
+ALTER TABLE clients             ENABLE ROW LEVEL SECURITY;
+ALTER TABLE suppliers           ENABLE ROW LEVEL SECURITY;
+ALTER TABLE supplier_purchases  ENABLE ROW LEVEL SECURITY;
+ALTER TABLE sales               ENABLE ROW LEVEL SECURITY;
+ALTER TABLE sale_items          ENABLE ROW LEVEL SECURITY;
+ALTER TABLE payments            ENABLE ROW LEVEL SECURITY;
+ALTER TABLE notifications       ENABLE ROW LEVEL SECURITY;
+
+DO $$
+DECLARE
+  t text;
+  tables text[] := ARRAY['subscriptions','role_permissions','products','stock_movements',
+                          'clients','suppliers','supplier_purchases','sales','sale_items',
+                          'payments','notifications'];
+BEGIN
+  FOREACH t IN ARRAY tables LOOP
+    EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON %I', t);
+    EXECUTE format($f$
+      CREATE POLICY tenant_isolation ON %I
+      USING (tenant_id = fn_session_uuid('app.tenant_id')
+             OR current_setting('app.is_superadmin', true) = 'true')
+      WITH CHECK (tenant_id = fn_session_uuid('app.tenant_id')
+             OR current_setting('app.is_superadmin', true) = 'true')
+    $f$, t);
+  END LOOP;
+END $$;
+
+-- La table "users" est mixte (tenant_id NULL pour les superadmins) : on ajoute
+-- une clause permettant à un utilisateur de toujours voir SA PROPRE ligne
+-- (utile pour /auth/me) en plus de l'isolation par tenant.
+DROP POLICY IF EXISTS tenant_isolation ON users;
+CREATE POLICY tenant_isolation ON users
+  USING (
+    tenant_id = fn_session_uuid('app.tenant_id')
+    OR current_setting('app.is_superadmin', true) = 'true'
+    OR id = fn_session_uuid('app.user_id')
+  )
+  WITH CHECK (
+    tenant_id = fn_session_uuid('app.tenant_id')
+    OR current_setting('app.is_superadmin', true) = 'true'
+  );
+
+-- La table "tenants" n'a pas de colonne tenant_id (c'est elle-même l'entité) :
+-- un commerce ne voit que sa propre fiche ; le superadmin les voit toutes.
+DROP POLICY IF EXISTS tenant_isolation ON tenants;
+CREATE POLICY tenant_isolation ON tenants
+  USING (
+    id = fn_session_uuid('app.tenant_id')
+    OR current_setting('app.is_superadmin', true) = 'true'
+  )
+  WITH CHECK (current_setting('app.is_superadmin', true) = 'true');
+  -- (la création de tenant passe par fn_signup_tenant ci-dessous, en SECURITY DEFINER)
+
+-- ============================================================================
+-- FONCTION D'INSCRIPTION ATOMIQUE (SECURITY DEFINER)
+-- Crée le tenant + son abonnement gratuit + son admin + ses permissions par
+-- défaut, en une seule transaction, en contournant le RLS de façon contrôlée
+-- (la fonction s'exécute avec les droits de son propriétaire, qui possède
+-- les tables — voir grants.sql pour la séparation des rôles).
+-- ============================================================================
+CREATE OR REPLACE FUNCTION fn_signup_tenant(
+  p_nom text, p_ville text, p_pays text, p_telephone text,
+  p_admin_nom text, p_admin_email text, p_password_hash text
+) RETURNS TABLE(tenant_id uuid, user_id uuid) AS $$
+DECLARE
+  v_tenant_id uuid;
+  v_user_id uuid;
+BEGIN
+  INSERT INTO tenants (nom, ville, pays, telephone)
+    VALUES (p_nom, p_ville, p_pays, p_telephone)
+    RETURNING id INTO v_tenant_id;
+
+  INSERT INTO subscriptions (tenant_id, plan, status, expiry)
+    VALUES (v_tenant_id, 'gratuit', 'actif', NULL);
+
+  INSERT INTO role_permissions (tenant_id, role, can_ventes, can_stock, can_rapports)
+    VALUES (v_tenant_id, 'vendeur', true, false, false);
+
+  INSERT INTO users (tenant_id, nom, email, password_hash, role)
+    VALUES (v_tenant_id, p_admin_nom, lower(p_admin_email), p_password_hash, 'admin')
+    RETURNING id INTO v_user_id;
+
+  RETURN QUERY SELECT v_tenant_id, v_user_id;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+-- ============================================================================
+-- DONNÉES DE DÉMONSTRATION (mot de passe pour tous les comptes : Demo1234!)
+-- Hash bcrypt pré-calculé pour "Demo1234!" — pas besoin de Node.js pour créer
+-- ces comptes de test.
+-- ============================================================================
+DO $$
+DECLARE
+  v_hash text := '$2a$10$IjRkHwzp1hk1Va5ZCMWLd./RuiLBTIX2cdP3IKN8Oi0WIeXhgQDD.';
+  v_tenant_id uuid;
+  v_user_id uuid;
+  v_product_id uuid;
+  v_client_id uuid;
+  v_supplier_id uuid;
+  v_sale_id uuid;
+BEGIN
+  -- Superadmin de la plateforme
+  INSERT INTO users (tenant_id, nom, email, password_hash, role)
+  VALUES (NULL, 'Propriétaire StockPro', 'admin@stockproafrique.com', v_hash, 'superadmin')
+  ON CONFLICT DO NOTHING;
+
+  -- Commerce de démonstration : Boutique Chez Synclair
+  SELECT tenant_id, user_id INTO v_tenant_id, v_user_id
+  FROM fn_signup_tenant('Boutique Chez Synclair', 'Cotonou', 'Bénin', '+229 90 00 00 01',
+                        'Synclair AGBOGBA', 'synclair@chezsynclair.bj', v_hash);
+
+  UPDATE subscriptions SET plan = 'premium', expiry = now() + interval '30 days', last_payment_at = now()
+  WHERE tenant_id = v_tenant_id;
+
+  INSERT INTO users (tenant_id, nom, email, password_hash, role)
+  VALUES (v_tenant_id, 'Aïcha Tchibozo', 'aicha@chezsynclair.bj', v_hash, 'vendeur');
+
+  INSERT INTO products (tenant_id, nom, categorie, prix_achat, prix_vente, quantite, seuil_alerte, code_barre)
+  VALUES
+    (v_tenant_id, 'Riz local 25kg', 'Alimentation', 12000, 15000, 18, 5, '6291000001'),
+    (v_tenant_id, 'Coca-Cola 50cl', 'Boissons', 300, 500, 120, 20, '6291000002'),
+    (v_tenant_id, 'Savon Marseille', 'Hygiène', 400, 600, 50, 10, '6291000003'),
+    (v_tenant_id, 'Chargeur téléphone', 'Électronique', 1500, 3000, 2, 5, '6291000004');
+
+  INSERT INTO clients (tenant_id, nom, telephone, adresse, credit_solde)
+  VALUES (v_tenant_id, 'Marcel Hounkpatin', '+229 97 00 11 22', 'Akpakpa, Cotonou', 4500)
+  RETURNING id INTO v_client_id;
+
+  INSERT INTO suppliers (tenant_id, nom, telephone, produits_fournis)
+  VALUES (v_tenant_id, 'Grossiste Dantokpa Riz & Co', '+229 90 11 22 33', 'Riz, Sucre, Huile')
+  RETURNING id INTO v_supplier_id;
+  INSERT INTO supplier_purchases (tenant_id, supplier_id, description, montant)
+  VALUES (v_tenant_id, v_supplier_id, 'Riz 25kg x20', 240000);
+
+  SELECT id INTO v_product_id FROM products WHERE tenant_id = v_tenant_id AND nom = 'Riz local 25kg';
+  INSERT INTO sales (tenant_id, client_id, total, remise, paiement_methode, operateur_mm)
+  VALUES (v_tenant_id, v_client_id, 16000, 0, 'mobile_money', 'mtn')
+  RETURNING id INTO v_sale_id;
+  INSERT INTO sale_items (tenant_id, sale_id, product_id, nom_produit, prix_vente, prix_achat, quantite)
+  VALUES (v_tenant_id, v_sale_id, v_product_id, 'Riz local 25kg', 15000, 12000, 1);
+
+  -- Deuxième commerce de démonstration : Quincaillerie ABC
+  SELECT tenant_id INTO v_tenant_id
+  FROM fn_signup_tenant('Quincaillerie ABC', 'Lomé', 'Togo', '+228 90 00 00 02',
+                        'Kossi Mensah', 'kossi@quincaillerieabc.tg', v_hash);
+  UPDATE subscriptions SET plan = 'standard', expiry = now() + interval '9 days', last_payment_at = now() - interval '21 days'
+  WHERE tenant_id = v_tenant_id;
+END $$;
+
+SELECT 'Installation terminée avec succès !' AS resultat;
